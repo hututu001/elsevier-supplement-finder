@@ -166,6 +166,36 @@ class DownloadTests(unittest.TestCase):
         for files in [['1.pdf', '1.pdf'], ['01.pdf', '1.pdf'], [[]], ['https://evil.test/file'], []]:
             with self.assertRaises(ValueError): manager.create({'pii': PII, 'files': files})
 
+    def test_download_manager_evicts_oldest_finished_task_at_capacity(self):
+        manager = downloads.Downloads(); self.addCleanup(manager.close)
+        oldest = self.make_task(['1.pdf']); oldest.status = 'complete'; oldest.updated = 1.0
+        serving = self.make_task(['2.pdf']); serving.status = 'complete'; serving.updated = 0.5; serving.serving = 1
+        manager.tasks[serving.id] = serving
+        manager.tasks[oldest.id] = oldest
+        for index in range(downloads.MAX_TASKS - 2):
+            task = self.make_task(['1.pdf']); task.status = 'complete'; task.updated = 10.0 + index
+            manager.tasks[task.id] = task
+        self.assertEqual(len(manager.tasks), downloads.MAX_TASKS)
+        payload = b'%PDF-eviction-test'
+        with patch.object(downloads, 'open_attachment', return_value=Response(payload, headers={'Content-Length': str(len(payload))})):
+            created = manager.create({'pii': PII, 'files': ['1.pdf']})
+            for _ in range(100):
+                if created.status in downloads.TERMINAL: break
+                time.sleep(.01)
+        self.assertEqual(created.status, 'complete')
+        self.assertNotIn(oldest.id, manager.tasks)
+        self.assertFalse(oldest.directory.exists())
+        self.assertIn(serving.id, manager.tasks)
+        self.assertEqual(len(manager.tasks), downloads.MAX_TASKS)
+        serving.serving = 0
+        # If every slot is actively serving, creation fails cleanly without evicting active transfers.
+        for task in manager.tasks.values():
+            task.serving = 1
+        with self.assertRaises(ValueError):
+            manager.create({'pii': PII, 'files': ['1.pdf']})
+        for task in manager.tasks.values():
+            task.serving = 0
+
 
 if __name__ == '__main__':
     unittest.main()

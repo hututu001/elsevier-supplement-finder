@@ -10,4 +10,6 @@ services:
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: localhost,127.0.0.1,::1
+      # Optional. Comma-separated hostnames or IPs for LAN / reverse-proxy self-hosting.
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
     stop_grace_period: 30s

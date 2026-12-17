@@ -19,6 +19,7 @@
   <symbol id="refresh" viewBox="0 0 24 24"><path d="M21 3v6h-6M3 21v-6h6M20 9a8 8 0 0 0-14-4L3 9m18 6-3 4a8 8 0 0 1-14-4"/></symbol>
   <symbol id="moon" viewBox="0 0 24 24"><path d="M20.5 13A9 9 0 0 1 11 3.5a9 9 0 1 0 9.5 9.5Z"/></symbol>
   <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
   <symbol id="stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></symbol>
 </defs></svg>
 <header class="site-header">
@@ -78,12 +79,27 @@
     </section>
     <section id="materials" class="card materials" aria-label="补充材料" hidden>
       <div class="materials-head"><div><h2>补充材料 <span id="found-count" class="count"></span></h2><p id="progress-label" class="hint" role="status" aria-live="polite"></p></div>
-        <div class="actions"><button id="archive" class="button primary compact" type="button" hidden><svg class="icon small"><use href="#package"/></svg><span>一键打包</span></button>
+        <div class="actions"><button id="copy-links" class="button compact" type="button" hidden><svg class="icon small"><use href="#copy"/></svg><span>复制全部链接</span></button>
+          <button id="archive" class="button primary compact" type="button" hidden><svg class="icon small"><use href="#package"/></svg><span>一键打包</span></button>
           <button id="continue" class="button compact" type="button" hidden><svg class="icon small"><use href="#search"/></svg>继续检查</button>
           <button id="recheck" class="button compact" type="button"><svg class="icon small"><use href="#refresh"/></svg>重新检查</button></div>
       </div>
       <progress id="check-progress" max="100" value="0" aria-label="材料检查进度"></progress>
       <div id="filters" class="filters" role="group" aria-label="按格式筛选" hidden></div>
+      <div id="selection-bar" class="selection-bar" hidden>
+        <div class="selection-left">
+          <label class="select-all"><input id="select-all" type="checkbox"><span id="select-all-label">全选</span></label>
+          <span id="selected-info" class="hint" hidden></span>
+          <button id="clear-selection" class="text-button" type="button" hidden>清空</button>
+        </div>
+        <label class="sort-control"><span class="sr-only">排序方式</span>
+          <select id="sort" aria-label="材料排序">
+            <option value="number">材料编号</option>
+            <option value="size-asc">大小从小到大</option>
+            <option value="size-desc">大小从大到小</option>
+          </select>
+        </label>
+      </div>
       <ul id="file-list" class="file-list"></ul>
       <p id="empty" class="empty"></p>
       <button id="expand" class="expand" type="button" aria-expanded="false" aria-controls="file-list" hidden></button>

@@ -2,7 +2,8 @@
 
 const $ = (id) => document.getElementById(id);
 const state = { identity: null, results: new Map(), scope: null, busy: false, sequence: 0,
-  checked: 0, total: 0, done: false, filter: "全部", expanded: false, uncertainExpanded: false,
+  checked: 0, total: 0, done: false, filter: "全部", sort: "number", selected: new Set(),
+  expanded: false, uncertainExpanded: false,
   downloading: false, download: null, controller: null, downloadEvents: null };
 const groups = { PDF: ["pdf"], 表格: ["xls", "xlsx", "csv"], 文档: ["doc", "docx", "ppt", "pptx"], 图片: ["jpg", "jpeg", "tif", "tiff", "png", "gif"], 视频: ["mp4", "mov"] };
 const defaultTypes = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "zip", "mp4", "mov", "jpg", "tif", "png", "gif"];
@@ -22,6 +23,29 @@ function icon(name, small = false) {
 }
 function safeLink(url, text, className = "") {
   const link = element("a", className, text); link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer"; return link;
+}
+async function copyText(text, button, labelNode, successText) {
+  let ok = false;
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); ok = true; } catch { /* Fall back for non-HTTPS LAN hosts. */ }
+  }
+  if (!ok) {
+    const area = document.createElement("textarea");
+    area.value = text; area.setAttribute("readonly", ""); area.style.position = "fixed"; area.style.opacity = "0";
+    document.body.append(area); area.select();
+    try { ok = document.execCommand("copy"); } catch { ok = false; }
+    area.remove();
+  }
+  if (!ok) { error("浏览器未允许自动复制，请点击文件名右键复制链接。"); return; }
+  const original = button.dataset.copyLabel || labelNode.textContent;
+  button.dataset.copyLabel = original;
+  clearTimeout(Number(button.dataset.copyTimer || 0));
+  labelNode.textContent = successText;
+  button.dataset.copyTimer = String(setTimeout(() => {
+    labelNode.textContent = button.dataset.copyLabel || original;
+    delete button.dataset.copyLabel;
+    delete button.dataset.copyTimer;
+  }, 1500));
 }
 function preferences() {
   return { maximum: Number($("maximum").value), concurrency: Number($("concurrency").value),
@@ -96,26 +120,78 @@ function rowsWith(status) {
   return [...state.results.values()].filter((row) => row.status === status && state.scope && numberOf(row) <= state.scope.maximum && state.scope.extensions.includes(extensionOf(row)))
     .sort((a, b) => numberOf(a) - numberOf(b) || types.indexOf(extensionOf(a)) - types.indexOf(extensionOf(b)));
 }
+function sortRows(rows) {
+  if (state.sort === "number") return rows;
+  return [...rows].sort((a, b) => {
+    const left = a.size || 0, right = b.size || 0;
+    if (!left && right) return 1;
+    if (left && !right) return -1;
+    return state.sort === "size-asc" ? left - right : right - left;
+  });
+}
+function currentTargets(found, filtered) {
+  const selected = found.filter((row) => state.selected.has(row.key));
+  return { selected, targets: selected.length ? selected : filtered };
+}
 function renderResults() {
   $("materials").hidden = !state.identity?.pii; if (!state.identity?.pii) return;
   const found = rowsWith("found"), uncertain = rowsWith("uncertain");
+  const foundKeys = new Set(found.map((row) => row.key));
+  for (const key of [...state.selected]) if (!foundKeys.has(key)) state.selected.delete(key);
   $("found-count").textContent = `${found.length} 个文件`;
   const cached = [...state.results.values()].filter((row) => row.cached && numberOf(row) <= state.scope.maximum && state.scope.extensions.includes(extensionOf(row))).length;
   $("progress-label").textContent = `${state.busy ? "正在检查" : state.done ? "检查完成" : "已停止"} ${state.checked} / ${state.total}${cached ? ` · 复用 ${cached} 项` : ""}`;
   $("check-progress").value = state.total ? state.checked / state.total * 100 : 0;
-  $("archive").hidden = found.length < 2 || found.length > 100; $("archive").disabled = state.downloading;
-  $("archive").querySelector("span").textContent = `一键打包 ${found.length} 份`;
   $("continue").hidden = state.busy || state.done;
   const counts = new Map(); found.forEach((row) => counts.set(groupOf(row), (counts.get(groupOf(row)) || 0) + 1));
-  if (!counts.has(state.filter)) state.filter = "全部";
-  $("filters").hidden = found.length <= 12; $("filters").replaceChildren();
-  if (found.length > 12) for (const label of ["全部", ...Object.keys(groups), "其他"]) {
+  if (counts.size <= 1 || !counts.has(state.filter)) state.filter = "全部";
+  $("filters").hidden = counts.size <= 1; $("filters").replaceChildren();
+  if (counts.size > 1) for (const label of ["全部", ...Object.keys(groups), "其他"]) {
     if (label !== "全部" && !counts.has(label)) continue;
     const button = element("button", "filter-button", `${label} ${label === "全部" ? found.length : counts.get(label)}`);
     button.type = "button"; button.setAttribute("aria-pressed", String(state.filter === label));
     button.addEventListener("click", () => { state.filter = label; state.expanded = false; renderResults(); }); $("filters").append(button);
   }
-  const filtered = state.filter === "全部" ? found : found.filter((row) => groupOf(row) === state.filter);
+  const ordered = sortRows(found);
+  const filtered = state.filter === "全部" ? ordered : ordered.filter((row) => groupOf(row) === state.filter);
+  const { selected, targets } = currentTargets(ordered, filtered);
+  const inScope = filtered.filter((row) => state.selected.has(row.key)).length;
+  const outside = selected.length - inScope;
+  const multiple = found.length > 1;
+  $("selection-bar").hidden = !multiple;
+  if (multiple) {
+    const selectAll = $("select-all");
+    selectAll.checked = filtered.length > 0 && inScope === filtered.length;
+    selectAll.indeterminate = inScope > 0 && inScope < filtered.length;
+    $("select-all-label").textContent = state.filter === "全部" ? "全选" : "全选当前";
+    const info = $("selected-info");
+    if (selected.length > 0) {
+      const totalBytes = selected.reduce((sum, row) => sum + (row.size || 0), 0);
+      const sizeText = selected.every((row) => row.size > 0) ? ` · ${formatBytes(totalBytes)}` : "";
+      info.textContent = `已选 ${selected.length} 份${sizeText}${outside > 0 ? `（含其他格式 ${outside} 份）` : ""}`;
+      info.hidden = false; $("clear-selection").hidden = false;
+    } else {
+      info.hidden = true; $("clear-selection").hidden = true;
+    }
+  }
+  const copyButton = $("copy-links");
+  copyButton.hidden = targets.length === 0;
+  if (targets.length > 0 && !copyButton.dataset.copyTimer) {
+    copyButton.querySelector("span").textContent = selected.length ? `复制所选 (${selected.length})` : state.filter === "全部" ? "复制全部链接" : "复制筛选链接";
+  }
+  const archive = $("archive");
+  archive.hidden = found.length < 2 || targets.length === 0;
+  if (!archive.hidden) {
+    if (targets.length > 100) {
+      archive.disabled = true;
+      archive.title = "单次打包最多 100 份，请先按格式筛选或勾选部分材料";
+      archive.querySelector("span").textContent = "超 100 份，请筛选/勾选";
+    } else {
+      archive.disabled = state.downloading;
+      archive.title = "";
+      archive.querySelector("span").textContent = targets.length === 1 ? "下载所选 1 份" : selected.length ? `打包所选 ${targets.length} 份` : state.filter === "全部" ? `一键打包 ${targets.length} 份` : `打包当前 ${targets.length} 份`;
+    }
+  }
   const visible = state.expanded ? filtered : filtered.slice(0, 6);
   const existing = new Map([...$("file-list").children].map((node) => [node.dataset.filename, node]));
   const wanted = new Set(visible.map((row) => row.filename));
@@ -123,17 +199,33 @@ function renderResults() {
   for (const [index, row] of visible.entries()) {
     let li = existing.get(row.filename);
     if (li) {
-      li.querySelector("button").disabled = state.downloading; li.querySelector(".file-size").textContent = formatBytes(row.size);
+      const checkbox = li.querySelector(".row-check");
+      checkbox.hidden = !multiple; checkbox.checked = state.selected.has(row.key);
+      li.querySelector(".download-btn").disabled = state.downloading; li.querySelector(".file-size").textContent = formatBytes(row.size);
       if ($("file-list").children[index] !== li) $("file-list").insertBefore(li, $("file-list").children[index] || null);
       continue;
     }
     li = element("li", "file-row"); li.dataset.filename = row.filename;
+    const main = element("div", "file-main");
+    const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.className = "row-check";
+    checkbox.hidden = !multiple; checkbox.checked = state.selected.has(row.key);
+    checkbox.setAttribute("aria-label", `选择材料 ${numberOf(row)} ${extensionOf(row).toUpperCase()}`);
+    checkbox.addEventListener("change", () => { if (checkbox.checked) state.selected.add(row.key); else state.selected.delete(row.key); renderResults(); });
     const link = safeLink(row.url, "", "file-link"); link.title = row.filename;
     const illustration = element("span", "file-icon"); illustration.append(icon("file"));
     link.append(illustration, element("span", "file-name", `材料 ${numberOf(row)}`), element("span", "file-format", extensionOf(row).toUpperCase()), icon("external", true));
-    const button = element("button", "button compact"); button.type = "button"; button.disabled = state.downloading; button.setAttribute("aria-label", `下载材料 ${numberOf(row)} ${extensionOf(row).toUpperCase()}`);
+    main.append(checkbox, link);
+    const rowActions = element("div", "row-actions");
+    const copyRow = element("button", "button compact ghost copy-btn"); copyRow.type = "button";
+    copyRow.setAttribute("aria-label", `复制链接 材料 ${numberOf(row)} ${extensionOf(row).toUpperCase()}`);
+    const copySpan = element("span", "", "复制");
+    copyRow.append(icon("copy", true), copySpan);
+    copyRow.addEventListener("click", () => void copyText(row.url, copyRow, copySpan, "已复制"));
+    const button = element("button", "button compact download-btn"); button.type = "button"; button.disabled = state.downloading;
+    button.setAttribute("aria-label", `下载材料 ${numberOf(row)} ${extensionOf(row).toUpperCase()}`);
     button.append(icon("download", true), document.createTextNode("下载")); button.addEventListener("click", () => startDownload([row.key]));
-    li.append(link, element("span", "file-size", formatBytes(row.size)), button); $("file-list").insertBefore(li, $("file-list").children[index] || null);
+    rowActions.append(copyRow, button);
+    li.append(main, element("span", "file-size", formatBytes(row.size)), rowActions); $("file-list").insertBefore(li, $("file-list").children[index] || null);
   }
   $("expand").hidden = filtered.length <= 6; $("expand").textContent = state.expanded ? "收起材料列表" : `展开其余 ${filtered.length - 6} 份`;
   $("expand").setAttribute("aria-expanded", String(state.expanded));
@@ -152,7 +244,11 @@ async function startSearch(keep = false, refresh = false) {
   if (!Number.isInteger(settings.maximum) || settings.maximum < 1 || settings.maximum > 100 || !Number.isInteger(settings.concurrency) || settings.concurrency < 1 || settings.concurrency > 88 || !settings.extensions.length) { error("请检查附件编号、并发，并至少选择一种文件类型。"); return; }
   state.controller?.abort(); state.controller = new AbortController(); const sequence = ++state.sequence;
   error(); state.scope = settings; state.checked = 0; state.total = settings.maximum * settings.extensions.length; state.done = false;
-  if (!keep) { state.identity = null; state.results.clear(); state.filter = "全部"; state.expanded = false; state.uncertainExpanded = false; }
+  if (!keep) {
+    state.identity = null; state.results.clear(); state.selected.clear(); state.filter = "全部"; state.sort = "number"; $("sort").value = "number";
+    state.expanded = false; state.uncertainExpanded = false;
+    if (!state.downloading) { $("download-panel").hidden = true; $("download-error").hidden = true; }
+  }
   renderIdentity(); busy(true); renderResults(); $("stage").textContent = "正在识别文献…";
   let ended = false;
   try {
@@ -231,7 +327,28 @@ $("pause").addEventListener("click", () => state.controller?.abort());
 $("continue").addEventListener("click", () => startSearch(true)); $("recheck").addEventListener("click", () => startSearch(true, true));
 $("expand").addEventListener("click", () => { state.expanded = !state.expanded; renderResults(); });
 $("expand-uncertain").addEventListener("click", () => { state.uncertainExpanded = !state.uncertainExpanded; renderResults(); });
-$("archive").addEventListener("click", () => startDownload(rowsWith("found").map((row) => row.key)));
+$("select-all").addEventListener("change", (event) => {
+  const ordered = sortRows(rowsWith("found"));
+  const filtered = state.filter === "全部" ? ordered : ordered.filter((row) => groupOf(row) === state.filter);
+  for (const row of filtered) { if (event.target.checked) state.selected.add(row.key); else state.selected.delete(row.key); }
+  renderResults();
+});
+$("clear-selection").addEventListener("click", () => { state.selected.clear(); renderResults(); });
+$("sort").addEventListener("change", (event) => { state.sort = event.target.value; renderResults(); });
+$("copy-links").addEventListener("click", () => {
+  const ordered = sortRows(rowsWith("found"));
+  const filtered = state.filter === "全部" ? ordered : ordered.filter((row) => groupOf(row) === state.filter);
+  const { targets } = currentTargets(ordered, filtered);
+  if (!targets.length) return;
+  const text = targets.map((row) => row.url).join("\n");
+  void copyText(text, $("copy-links"), $("copy-links").querySelector("span"), targets.length === 1 ? "链接已复制" : `已复制 ${targets.length} 条`);
+});
+$("archive").addEventListener("click", () => {
+  const ordered = sortRows(rowsWith("found"));
+  const filtered = state.filter === "全部" ? ordered : ordered.filter((row) => groupOf(row) === state.filter);
+  const { targets } = currentTargets(ordered, filtered);
+  if (targets.length >= 1 && targets.length <= 100) startDownload(targets.map((row) => row.key));
+});
 $("retry-download").addEventListener("click", () => startDownload([], state.download));
 $("cancel-download").addEventListener("click", async () => {
   try { await request(`/api/downloads/${state.downloadTask}/cancel`, {}); $("download-status").textContent = "正在取消…"; $("cancel-download").hidden = true; }

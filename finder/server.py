@@ -2,16 +2,19 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
+import os
 import re
 import threading
 import time
 from urllib.parse import quote, urlparse
 
+from . import __version__
 from .downloads import Downloads, TERMINAL
 from .network import DEFAULT_EXTENSIONS, EXTENSIONS
 from .search import SEARCH_SLOTS, search, validate_search
 
 STATIC = Path(__file__).resolve().parent.parent / 'static'
+LOOPBACK_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
 ASSETS = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
 ASSETS['/images/logo.webp'] = ('images/logo.webp', 'image/webp')
 ASSETS['/images/favicon.png'] = ('images/favicon.png', 'image/png')
@@ -20,11 +23,29 @@ for name in ('logo.svg', 'supplement-backdrop.svg', 'supplement-documents.svg', 
 POLICY = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 
+def parse_allowed_hosts(value=''):
+    hosts = set(LOOPBACK_HOSTS)
+    items = value.split(',') if isinstance(value, str) else list(value or [])
+    for raw in items:
+        item = str(raw).strip().lower()
+        if not item or item == '*':
+            continue
+        probe = item if item.startswith('[') or ':' not in item else f'[{item}]'
+        try:
+            parsed = urlparse('http://' + probe)
+            if parsed.hostname and not parsed.username and not parsed.password and not parsed.path and parsed.port is None:
+                hosts.add(parsed.hostname.lower())
+        except ValueError:
+            continue
+    return frozenset(hosts)
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address):
+    def __init__(self, address, *, allowed_hosts=None):
         self.downloads = None
+        self.allowed_hosts = parse_allowed_hosts(os.environ.get('ALLOWED_HOSTS', '') if allowed_hosts is None else allowed_hosts)
         super().__init__(address, Handler)
         try:
             self.downloads = Downloads()
@@ -50,7 +71,8 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get('Host', '')
         try:
             parsed = urlparse('http://' + host)
-            if parsed.hostname not in {'localhost', '127.0.0.1', '::1'} or parsed.username or parsed.password or parsed.path:
+            allowed = getattr(self.server, 'allowed_hosts', LOOPBACK_HOSTS)
+            if not parsed.hostname or parsed.hostname.lower() not in allowed or parsed.username or parsed.password or parsed.path:
                 return False
             if not public_resource:
                 # Fetch Metadata is set by the browser, not page JavaScript.
@@ -59,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
                 site = self.headers.get('Sec-Fetch-Site')
                 if site in ('cross-site', 'same-site'):
                     return False
-                if site != 'same-origin' and self.headers.get('Origin') not in (None, 'http://' + host):
+                if site != 'same-origin' and self.headers.get('Origin') not in (None, 'http://' + host, 'https://' + host):
                     return False
         except ValueError:
             return False
@@ -147,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         public_resource = path in ASSETS or path in {'/api/settings', '/api/health'}
         if not self.trusted(public_resource=public_resource):
-            self.json({'error': '请使用 localhost 或 127.0.0.1 打开本地网页'}, 403)
+            self.json({'error': '请使用 localhost、127.0.0.1 或已在 ALLOWED_HOSTS 中配置的地址打开网页'}, 403)
             return
         try:
             if path in ASSETS:
@@ -158,9 +180,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             elif path == '/api/settings':
                 self.json({'extensions': EXTENSIONS, 'defaultExtensions': DEFAULT_EXTENSIONS,
-                           'maximum': 11, 'concurrency': 32, 'version': '1.0.0'})
+                           'maximum': 11, 'concurrency': 32, 'version': __version__})
             elif path == '/api/health':
-                self.json({'ok': True, 'version': '1.0.0'})
+                self.json({'ok': True, 'version': __version__})
             elif match := re.fullmatch(r'/api/downloads/([a-f0-9]{32})/(events|file)', path):
                 task = self.server.downloads.get(match[1])
                 if not task:

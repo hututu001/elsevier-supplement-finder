@@ -15,6 +15,7 @@ CHUNK = 256 * 1024
 RANGE_THRESHOLD = 8 * 1024**2
 MAX_TASK_BYTES = 8 * 1024**3
 TASK_TTL = 3600
+MAX_TASKS = 32
 TERMINAL = {'complete', 'error', 'cancelled'}
 
 
@@ -215,14 +216,27 @@ class Downloads:
         files = [attachment(body.get('pii', ''), key) for key in dict.fromkeys(body['files'])]
         if len(files) != len(body['files']) or len({file['key'] for file in files}) != len(files):
             raise ValueError('附件列表重复或无效')
+        evicted = []
         with self.lock:
             if sum(task.status not in TERMINAL for task in self.tasks.values()) >= 2:
                 raise ValueError('已有两个下载任务，请完成后再试')
-            if len(self.tasks) >= 32:
-                raise ValueError('临时下载任务已满，请稍后再试或重启程序清理')
+            if len(self.tasks) >= MAX_TASKS:
+                idle = sorted(
+                    (task.updated, key)
+                    for key, task in self.tasks.items()
+                    if task.status in TERMINAL and not task.serving
+                )
+                for _, old_key in idle:
+                    if len(self.tasks) < MAX_TASKS:
+                        break
+                    evicted.append(self.tasks.pop(old_key).directory)
+            if len(self.tasks) >= MAX_TASKS:
+                raise ValueError('临时下载任务繁忙，请等待当前传输完成后再试')
             task = Task(body['pii'], files)
             self.tasks[task.id] = task
             self.pool.submit(run_task, task)
+        for directory in evicted:
+            shutil.rmtree(directory, ignore_errors=True)
         return task
 
     def get(self, identity):
@@ -231,10 +245,13 @@ class Downloads:
 
     def reap(self):
         while not self.closed.wait(30):
+            removed = []
             with self.lock:
                 stale = [key for key, task in self.tasks.items() if task.status in TERMINAL and not task.serving and time.monotonic() - task.updated > TASK_TTL]
                 for key in stale:
-                    shutil.rmtree(self.tasks.pop(key).directory, ignore_errors=True)
+                    removed.append(self.tasks.pop(key).directory)
+            for directory in removed:
+                shutil.rmtree(directory, ignore_errors=True)
 
     def close(self):
         self.closed.set()

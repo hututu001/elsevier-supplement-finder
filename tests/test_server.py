@@ -112,6 +112,33 @@ class WebTests(unittest.TestCase):
             self.assertEqual(resumed[0], 206); self.assertEqual(resumed[2], payload[5:10])
             self.assertEqual(self.request(f'/api/downloads/{task_id}/file', headers={'Range': 'bytes=9999-'})[0], 416)
 
+    def test_allowed_hosts_enables_lan_and_reverse_proxy_while_blocking_wildcards_and_unknown_hosts(self):
+        custom = Server(('127.0.0.1', 0), allowed_hosts='192.168.1.10, Sup.Example.COM, *, bad/host, http://evil.test')
+        port = custom.server_address[1]
+        thread = threading.Thread(target=custom.serve_forever, daemon=True); thread.start()
+        self.addCleanup(lambda: (custom.shutdown(), custom.server_close(), thread.join(2)))
+
+        def send(path, body=None, headers=None):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+            supplied = {'Content-Type': 'application/json', 'X-Local-Request': '1', **(headers or {})}
+            conn.request('POST' if body is not None else 'GET', path, json.dumps(body) if body is not None else None, supplied)
+            resp = conn.getresponse(); data = resp.read(); conn.close()
+            return resp.status, data
+
+        self.assertEqual(send('/api/health', headers={'Host': f'192.168.1.10:{port}'})[0], 200)
+        self.assertEqual(send('/api/health', headers={'Host': 'sup.example.com'})[0], 200)
+        self.assertEqual(send('/api/health', headers={'Host': 'evil.test'})[0], 403)
+        with patch.object(search, 'probe', side_effect=lambda file, *_: {**file, 'status': 'missing'}):
+            status, body = send('/api/search', {'query': PII, 'maximum': 1, 'extensions': ['pdf']},
+                                headers={'Host': 'sup.example.com', 'Origin': 'https://sup.example.com'})
+            self.assertEqual(status, 200)
+            self.assertIn(b'event: done\n', body)
+            status_lan, _ = send('/api/search', {'query': PII, 'maximum': 1, 'extensions': ['pdf']},
+                                 headers={'Host': f'192.168.1.10:{port}', 'Origin': f'http://192.168.1.10:{port}'})
+            self.assertEqual(status_lan, 200)
+        self.assertEqual(send('/api/search', {'query': PII}, headers={'Host': 'sup.example.com', 'Origin': 'https://evil.test'})[0], 403)
+        self.assertEqual(send('/api/search', {'query': PII}, headers={'Host': 'sup.example.com', 'Origin': 'https://sup.example.com', 'Sec-Fetch-Site': 'cross-site'})[0], 403)
+
 
 if __name__ == '__main__':
     unittest.main()
